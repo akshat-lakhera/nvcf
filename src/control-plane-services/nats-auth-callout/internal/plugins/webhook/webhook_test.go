@@ -26,11 +26,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/types"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/audit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -400,39 +400,46 @@ func TestWebhookPlugin(t *testing.T) {
 	})
 }
 
-// TestWebhookPluginAuditLog checks the audit entry written for allowed and denied requests.
+// auditRecorder collects the audit events recorded by the plugin.
+type auditRecorder struct {
+	events []audit.AuditPayload
+}
+
+func (r *auditRecorder) RecordEvent(event *audit.AuditPayload) {
+	r.events = append(r.events, *event)
+}
+
+// TestWebhookPluginAuditLog checks the audit event recorded for allowed and denied requests.
 func TestWebhookPluginAuditLog(t *testing.T) {
 	tests := []struct {
 		name     string
 		response testServerResponse
 		wantErr  bool
-		want     map[string]any
+		want     audit.AuditPayload
 	}{
 		{
 			name:     "allow",
 			response: testServerResponse{statusCode: http.StatusOK, responseBody: createSuccessfulResponse()},
-			want: map[string]any{
-				"level":       "AUDIT",
-				"msg":         "[AUDIT] Webhook authentication",
-				"plugin":      "webhook",
-				"account":     "test-account",
-				"plugin_name": "webhook-alias",
-				"result":      "allow",
-				"user_id":     "test-user-123",
+			want: audit.AuditPayload{
+				Operation: "authenticate",
+				Type:      "webhook",
+				ObjectID:  "test-account",
+				ActorID:   "test-user-123",
+				Result:    "allow",
+				Summary:   "Webhook authentication via plugin webhook-alias",
 			},
 		},
 		{
 			name:     "deny",
 			response: testServerResponse{statusCode: http.StatusUnauthorized},
 			wantErr:  true,
-			want: map[string]any{
-				"level":       "AUDIT",
-				"msg":         "[AUDIT] Webhook authentication",
-				"plugin":      "webhook",
-				"account":     "test-account",
-				"plugin_name": "webhook-alias",
-				"result":      "deny",
-				"error":       "webhook authentication failed",
+			want: audit.AuditPayload{
+				Operation: "authenticate",
+				Type:      "webhook",
+				ObjectID:  "test-account",
+				Result:    "deny",
+				Summary:   "Webhook authentication via plugin webhook-alias",
+				Data:      audit.AuditRequestData{ErrorMessage: "webhook authentication failed"},
 			},
 		},
 	}
@@ -443,27 +450,22 @@ func TestWebhookPluginAuditLog(t *testing.T) {
 			defer server.Close()
 			plugin, err := NewPlugin(Config{URL: server.URL, Timeout: 5 * time.Second, RetryAttempts: 1}, zaptest.NewLogger(t))
 			require.NoError(t, err)
-			var out bytes.Buffer
-			plugin.auditLogger = newAuditLogger(zapcore.AddSync(&out))
+			recorder := &auditRecorder{}
+			plugin.auditor = recorder
 
 			authReq := &types.Request{Account: "test-account", PluginName: "webhook-alias", Payload: "test-token"}
 			_, err = plugin.Authenticate(context.Background(), authReq)
 			assert.Equal(t, tt.wantErr, err != nil, "Authenticate error: %v", err)
 
-			require.Equal(t, 1, strings.Count(out.String(), "\n"), "want exactly one audit entry, got %q", out.String())
-			var entry map[string]any
-			require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
-			assert.NotEmpty(t, entry["ts"])
-			delete(entry, "ts")
-			assert.Equal(t, tt.want, entry)
-			assert.NotContains(t, out.String(), authReq.Payload, "audit entry must not contain the token")
+			require.Len(t, recorder.events, 1)
+			assert.Equal(t, tt.want, recorder.events[0])
 		})
 	}
 }
 
 // TestWebhookPluginAuditLogOmitsURLCredentials checks that a failed request does not
-// write credentials from the configured webhook URL or a redirect Location to the
-// audit entry or the error.
+// record credentials from the configured webhook URL or a redirect Location in the
+// audit event or the error.
 func TestWebhookPluginAuditLogOmitsURLCredentials(t *testing.T) {
 	secrets := []string{"audit-user", "audit-password", "audit-query-secret", "redirect-secret"}
 	tests := []struct {
@@ -524,21 +526,23 @@ func TestWebhookPluginAuditLogOmitsURLCredentials(t *testing.T) {
 			}
 			plugin, err := NewPlugin(Config{URL: webhookURL.String(), Timeout: timeout, RetryAttempts: 1}, zaptest.NewLogger(t))
 			require.NoError(t, err)
-			var out bytes.Buffer
-			plugin.auditLogger = newAuditLogger(zapcore.AddSync(&out))
+			recorder := &auditRecorder{}
+			plugin.auditor = recorder
 
 			authReq := &types.Request{Account: "test-account", PluginName: "webhook-alias", Payload: "test-token"}
 			_, err = plugin.Authenticate(context.Background(), authReq)
 			require.Error(t, err)
 			assert.Equal(t, tt.wantError, err.Error())
 
-			var entry map[string]any
-			require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
-			assert.Equal(t, "deny", entry["result"])
-			assert.Equal(t, err.Error(), entry["error"])
+			require.Len(t, recorder.events, 1)
+			event := recorder.events[0]
+			assert.Equal(t, "deny", event.Result)
+			assert.Equal(t, err.Error(), event.Data.ErrorMessage)
+			recorded, marshalErr := json.Marshal(event)
+			require.NoError(t, marshalErr)
 			for _, secret := range secrets {
 				assert.NotContains(t, err.Error(), secret, "error must not contain URL credentials")
-				assert.NotContains(t, out.String(), secret, "audit entry must not contain URL credentials")
+				assert.NotContains(t, string(recorded), secret, "audit event must not contain URL credentials")
 			}
 		})
 	}
@@ -548,7 +552,20 @@ func TestWebhookPluginAuditLogOmitsURLCredentials(t *testing.T) {
 // cover is logged without its text, and without claiming the retries ran out.
 func TestLogSafeValueUnrecognizedError(t *testing.T) {
 	err := errors.New("POST http://user:secret@example.com/?token=secret failed")
-	assert.Equal(t, "request failed", logSafeValue("error", err))
+	assert.Equal(t, "request failed", (&leveledLoggerAdapter{}).logSafeValue("error", err))
+}
+
+// TestLogSafeValueRequest checks that the retry log's request value is built from
+// the redacted webhook URL, whatever the configured URL or the logged text holds.
+func TestLogSafeValueRequest(t *testing.T) {
+	configured := "http://user:secret@example.com/auth?token=secret value&x=1"
+	adapter := &leveledLoggerAdapter{logURL: redactedURL(configured)}
+	for _, request := range []string{
+		"POST " + configured + " (status: 503)",
+		"POST " + configured,
+	} {
+		assert.Equal(t, "POST http://example.com/auth", adapter.logSafeValue("request", request))
+	}
 }
 
 // TestWebhookPluginServiceLogsOmitURLCredentials checks that the service log lines
@@ -580,7 +597,7 @@ func TestWebhookPluginServiceLogsOmitURLCredentials(t *testing.T) {
 			handler: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 			},
-			wantLogs: []string{"(status: 503)"},
+			wantLogs: []string{"retrying request"},
 		},
 		{
 			name: "transport failure",
@@ -617,7 +634,7 @@ func TestWebhookPluginServiceLogsOmitURLCredentials(t *testing.T) {
 			logger := zap.New(zapcore.NewCore(encoder, zapcore.Lock(zapcore.AddSync(&out)), zapcore.DebugLevel))
 			plugin, err := NewPlugin(Config{URL: webhookURL.String(), Timeout: 5 * time.Second, RetryAttempts: 1}, logger)
 			require.NoError(t, err)
-			plugin.auditLogger = zap.NewNop()
+			plugin.auditor = audit.NewNoopAuditor()
 
 			authReq := &types.Request{Account: "test-account", PluginName: "webhook-alias", Payload: "test-token"}
 			_, _ = plugin.Authenticate(context.Background(), authReq)
@@ -632,4 +649,29 @@ func TestWebhookPluginServiceLogsOmitURLCredentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestWebhookPluginRetryLogOmitsQueryWithSpace checks that a retried request is logged
+// as the method and the redacted URL even when the configured query holds a space.
+func TestWebhookPluginRetryLogOmitsQueryWithSpace(t *testing.T) {
+	var out bytes.Buffer
+	encoder := zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
+	logger := zap.New(zapcore.NewCore(encoder, zapcore.Lock(zapcore.AddSync(&out)), zapcore.DebugLevel))
+	plugin, err := NewPlugin(Config{URL: "http://example.com/auth?token=secret-part one secret-part two", Timeout: 5 * time.Second, RetryAttempts: 1}, logger)
+	require.NoError(t, err)
+	plugin.auditor = audit.NewNoopAuditor()
+	plugin.retryClient.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody, Request: r}, nil
+	})
+
+	_, _ = plugin.Authenticate(context.Background(), &types.Request{Account: "test-account", PluginName: "webhook-alias", Payload: "test-token"})
+
+	logs := out.String()
+	assert.Contains(t, logs, `"msg":"retrying request"`)
+	assert.Contains(t, logs, `"request":"POST http://example.com/auth"`)
+	assert.NotContains(t, logs, "secret-part")
 }

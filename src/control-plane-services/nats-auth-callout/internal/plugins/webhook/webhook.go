@@ -28,8 +28,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/config"
@@ -39,7 +37,6 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 )
 
 // Config contains Webhook plugin configuration.
@@ -62,7 +59,7 @@ type Plugin struct {
 	config      *Config
 	retryClient *retryablehttp.Client
 	logger      *zap.Logger
-	auditLogger *zap.Logger
+	auditor     audit.Auditor
 	// logURL is the configured URL without userinfo, query or fragment.
 	logURL string
 }
@@ -111,14 +108,15 @@ func NewPlugin(configData any, logger *zap.Logger) (*Plugin, error) {
 		Transport: instrumentedTransport,
 	}
 
-	retryClient.Logger = &leveledLoggerAdapter{logger}
+	logURL := redactedURL(webhookConfig.URL)
+	retryClient.Logger = &leveledLoggerAdapter{Logger: logger, logURL: logURL}
 
 	plugin := &Plugin{
 		config:      webhookConfig,
 		retryClient: retryClient,
 		logger:      logger.With(zap.String("plugin", "webhook")),
-		auditLogger: newAuditLogger(zapcore.AddSync(os.Stdout)),
-		logURL:      redactedURL(webhookConfig.URL),
+		auditor:     audit.NewLogAuditor(),
+		logURL:      logURL,
 	}
 
 	return plugin, nil
@@ -132,16 +130,6 @@ func redactedURL(rawURL string) string {
 		return ""
 	}
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
-}
-
-// newAuditLogger returns a logger that writes entries at the AUDIT level. It does
-// not use the service log level or sampling, so every decision is recorded.
-func newAuditLogger(ws zapcore.WriteSyncer) *zap.Logger {
-	encoderConfig := zap.NewProductionEncoderConfig()
-	encoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
-	encoderConfig.EncodeLevel = audit.AuditLevelEncoder
-	core := zapcore.NewCore(zapcore.NewJSONEncoder(encoderConfig), ws, zapcore.InfoLevel)
-	return zap.New(core).With(zap.String("plugin", "webhook"))
 }
 
 // Authenticate validates the request using webhook and returns auth result.
@@ -158,16 +146,20 @@ func (p *Plugin) Authenticate(ctx context.Context, req *types.Request) (*types.R
 
 // auditAuthentication records the allow or deny decision for an authentication request.
 func (p *Plugin) auditAuthentication(req *types.Request, result *types.Result, err error) {
-	fields := []zap.Field{
-		zap.String("account", req.Account),
-		zap.String("plugin_name", req.PluginName),
+	event := &audit.AuditPayload{
+		Operation: "authenticate",
+		Type:      "webhook",
+		ObjectID:  req.Account,
+		Summary:   "Webhook authentication via plugin " + req.PluginName,
 	}
 	if err != nil {
-		fields = append(fields, zap.String("result", "deny"), zap.Error(err))
+		event.Result = "deny"
+		event.Data.ErrorMessage = err.Error()
 	} else {
-		fields = append(fields, zap.String("result", "allow"), zap.String("user_id", result.UserID))
+		event.Result = "allow"
+		event.ActorID = result.UserID
 	}
-	p.auditLogger.Info("[AUDIT] Webhook authentication", fields...)
+	p.auditor.RecordEvent(event)
 }
 
 // callWebhook calls the webhook endpoint with retries.
@@ -353,27 +345,29 @@ func parseWebhookConfig(configData any) (*Config, error) {
 // leveledLoggerAdapter adapts zap.Logger to retryablehttp.Logger interface.
 type leveledLoggerAdapter struct {
 	*zap.Logger
+	// logURL is the webhook URL without userinfo, query or fragment.
+	logURL string
 }
 
 func (l *leveledLoggerAdapter) Error(msg string, keysAndValues ...any) {
-	l.Logger.Error(msg, mapKvToZapFields(keysAndValues...)...)
+	l.Logger.Error(msg, l.mapKvToZapFields(keysAndValues...)...)
 }
 
 func (l *leveledLoggerAdapter) Info(msg string, keysAndValues ...any) {
-	l.Logger.Info(msg, mapKvToZapFields(keysAndValues...)...)
+	l.Logger.Info(msg, l.mapKvToZapFields(keysAndValues...)...)
 }
 
 func (l *leveledLoggerAdapter) Debug(msg string, keysAndValues ...any) {
-	l.Logger.Debug(msg, mapKvToZapFields(keysAndValues...)...)
+	l.Logger.Debug(msg, l.mapKvToZapFields(keysAndValues...)...)
 }
 
 func (l *leveledLoggerAdapter) Warn(msg string, keysAndValues ...any) {
-	l.Logger.Warn(msg, mapKvToZapFields(keysAndValues...)...)
+	l.Logger.Warn(msg, l.mapKvToZapFields(keysAndValues...)...)
 }
 
 // mapKvToZapFields converts key-value pairs to zap fields. The retryable client puts
 // the request URL into its url, request and error values, so those are redacted.
-func mapKvToZapFields(keysAndValues ...any) []zap.Field {
+func (l *leveledLoggerAdapter) mapKvToZapFields(keysAndValues ...any) []zap.Field {
 	if len(keysAndValues)%2 != 0 {
 		return []zap.Field{zap.Int("invalid_kv_pairs", len(keysAndValues))}
 	}
@@ -384,15 +378,16 @@ func mapKvToZapFields(keysAndValues ...any) []zap.Field {
 		if !ok {
 			key = fmt.Sprintf("key_%d", i/2)
 		}
-		fields = append(fields, zap.Any(key, logSafeValue(key, keysAndValues[i+1])))
+		fields = append(fields, zap.Any(key, l.logSafeValue(key, keysAndValues[i+1])))
 	}
 	return fields
 }
 
 // logSafeValue strips URL credentials from a retryable client log value. A url value
 // is a URL, a request value is "METHOD URL" with an optional status suffix, and an
-// error value can embed the request URL or a redirect Location.
-func logSafeValue(key string, value any) any {
+// error value can embed the request URL or a redirect Location. The webhook always
+// sends a POST, so the request value is rebuilt from the redacted URL.
+func (l *leveledLoggerAdapter) logSafeValue(key string, value any) any {
 	if err, ok := value.(error); ok {
 		// The retryable client logs each failed attempt, so an unrecognized error
 		// here is not the final one.
@@ -409,12 +404,7 @@ func logSafeValue(key string, value any) any {
 	case "url":
 		return redactedURL(s)
 	case "request":
-		parts := strings.SplitN(s, " ", 3)
-		if len(parts) < 2 {
-			return ""
-		}
-		parts[1] = redactedURL(parts[1])
-		return strings.Join(parts, " ")
+		return http.MethodPost + " " + l.logURL
 	default:
 		return value
 	}
